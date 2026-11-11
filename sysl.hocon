@@ -25,7 +25,7 @@ package {
 }
 
 dependencies {
-  parsing { git = "github.com/sysl-lang/parsing", version = "0.14.1" }
+  parsing { git = "github.com/sysl-lang/parsing", version = "0.14.2" }
 }
 
 // A document's size is not known until it has been read, so the tree is built on the heap. Nothing
