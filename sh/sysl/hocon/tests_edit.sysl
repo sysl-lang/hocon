@@ -260,7 +260,7 @@ syntax_org_round_trip()
         end if
     end for
 
-    print(s"round trip: $read manifests read, $refused refused by the reader")
+    println(s"round trip: $read manifests read, $refused refused by the reader")
     assert_eq(bad.finish(), "")
 
 // -- replace -------------------------------------------------------------------------------------

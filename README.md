@@ -39,9 +39,9 @@ main()
         Ok(doc) ->
             val d1 = doc.root.get("d1").unwrap()
 
-            print(d1.get("color").unwrap().as_text())        // Some(green)
-            print(src.locate(d1.get("pin").unwrap().span.start))  // 1:13, where 16 was written
-        Err(d) -> print(d.render(src))
+            println(d1.get("color").unwrap().as_text())        // Some(green)
+            println(src.locate(d1.get("pin").unwrap().span.start))  // 1:13, where 16 was written
+        Err(d) -> println(d.render(src))
 ```
 
 ## The tree
@@ -101,8 +101,8 @@ main()
     val text = "package {\n  name    = \"app\"  // the name\n  version = \"0.1.0\"\n}\n"
 
     add_entry(source_of("sysl.hocon", text), "package.sysl", "\"0.6.0\"") match
-        Ok(e) -> print(e.text)      // the new line is `  sysl    = "0.6.0"`, and the comment stays
-        Err(d) -> print(d.message)
+        Ok(e) -> println(e.text)      // the new line is `  sysl    = "0.6.0"`, and the comment stays
+        Err(d) -> println(d.message)
 ```
 
 ## What is read
