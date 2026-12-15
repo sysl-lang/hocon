@@ -1,0 +1,313 @@
+module sh.sysl.hocon
+@tests
+
+import sh.sysl.parsing.{source, source_of}
+import sysl.buf.{Buf, buf}
+import sysl.text.str_builder
+
+// What a caller gives for the paths a document does not hold, the limits a document is read within,
+// and the rows it reads into.
+
+private env(name: string) -> Option[string] = name match
+    "PORT" -> Some("9090")
+    "HOME" -> Some("/home/ed")
+    "EMPTY" -> Some("")
+    "a.b" -> Some("dotted")
+    "LOOP" -> Some("${LOOP}")
+    _ -> None
+
+private with_env(text: string) -> string
+    val src = source_of("t.conf", text)
+
+    parse_with(src, env) match
+        Ok(d) -> render(d.root)
+        Err(d) -> s"${src.locate(d.span.start)} ${d.message}"
+end with_env
+
+private refusal(text: string) -> string
+    val src = source_of("t.conf", text)
+
+    parse(src) match
+        Ok(_) -> "read"
+        Err(d) -> s"${src.locate(d.span.start)} ${d.message}"
+end refusal
+
+private times(s: string, n: int) -> string
+    var b = str_builder()
+
+    for _ in 0..<n
+        b.push(s)
+
+    b.finish()
+end times
+
+// -- a path the document does not hold ---------------------------------------------------------------
+
+@test("a path the document does not hold is asked for, required or optional, and is a string")
+a_missing_path_is_given()
+    val src = source_of("t.conf", "a = 1\nport = ${PORT}\nmaybe = ${?PORT}")
+    val root = parse_with(src, env).unwrap().root
+
+    assert_eq(root.at("port").unwrap().as_quoted(), Some("9090"))
+    assert_eq(root.at("maybe").unwrap().as_quoted(), Some("9090"))
+    assert_eq(root.at("port").unwrap().as_long(), None)
+    assert_eq(s"${src.locate(root.at("port").unwrap().span.start)}", "2:8")
+    assert_eq(root.at("port").unwrap().span.end, 20)
+
+@test("the document wins over what is given, wherever it sets the path")
+the_document_wins()
+    assert_eq(with_env("x = ${PORT}\nPORT = 1"), with_env("x = 1\nPORT = 1"))
+    assert_eq(with_env("x = ${PORT}\nPORT = null"), with_env("x = null\nPORT = null"))
+    assert_eq(with_env("x = ${?a.b}\na { b = 2 }"), with_env("x = 2\na { b = 2 }"))
+
+@test("a default is overridden where the path is given, and stands where it is not")
+a_default_is_overridden()
+    assert_eq(with_env("port = 80\nport = ${?PORT}"), with_env("port = \"9090\""))
+    assert_eq(with_env("port = 80\nport = ${?NOPE}"), with_env("port = 80"))
+    assert_eq(with_env("s { port = 80, port = ${?PORT} }\nu = \"h:\"${s.port}"), with_env("s { port = \"9090\" }\nu = \"h:9090\""))
+
+@test("given text joins other text, may be empty, and is never read as a substitution")
+given_text_is_text()
+    assert_eq(with_env("d = ${HOME}/bin"), with_env("d = \"/home/ed/bin\""))
+    assert_eq(with_env("d = \"<\"${EMPTY}\">\""), with_env("d = \"<>\""))
+    assert_eq(with_env("d = ${LOOP}"), "d = \"${LOOP}\"\n")
+
+@test("a path is asked for as its names joined by dots, and one the document holds part of is missing")
+a_path_is_asked_for_by_name()
+    assert_eq(with_env("x = ${a.b}"), with_env("x = \"dotted\""))
+    assert_eq(with_env("x = ${\"a.b\"}"), with_env("x = \"dotted\""))
+    assert_eq(with_env("a = 1, x = ${a.b}"), with_env("a = 1, x = \"dotted\""))
+    assert_eq(with_env("a { c = 1 }, x = ${a.b}"), with_env("a { c = 1 }, x = \"dotted\""))
+
+@test("a path set only by an optional that named nothing is asked for")
+an_unset_path_is_asked_for()
+    assert_eq(with_env("PORT = ${?NOPE}\nx = ${PORT}"), with_env("x = \"9090\""))
+
+@test("a path given nothing for is refused, or left unset where it is optional")
+a_path_given_nothing()
+    assert_eq(with_env("x = 1\ny = ${NOPE}"), "2:5 no value at `${NOPE}`")
+    assert_eq(with_env("x = 1\ny = ${?NOPE}"), with_env("x = 1"))
+    assert_eq(with_env("PORT = ${PORT}"), "1:8 a substitution cycle: `${PORT}` needs its own value")
+
+@test("parse asks nothing, and says so")
+parse_has_no_environment()
+    parse(source_of("t.conf", "x = ${PORT}")) match
+        Ok(_) -> panic("read")
+        Err(d) -> assert_eq(d.note, "a substitution names a path from the top of the document; environment variables are not consulted")
+
+@test("resolve_with resolves a tree read as written")
+resolve_with_a_tree()
+    val src = source_of("t.conf", "x = ${PORT}")
+    val doc = parse_unresolved(src).unwrap()
+
+    assert_eq(resolve_with(src, doc.root, env).unwrap().get("x").unwrap().as_text(), Some("9090"))
+
+// -- limits ------------------------------------------------------------------------------------------
+
+@test("a document nests 128 deep and no deeper, by brackets, braces or dots")
+nesting_is_limited()
+    assert_eq(refusal(s"a = ${times("[", 127)}${times("]", 127)}"), "read")
+    assert_eq(refusal(s"a = ${times("[", 128)}${times("]", 128)}"), "1:132 nested more than 128 deep")
+    assert_eq(refusal(s"${times("a{", 127)}${times("}", 127)}"), "read")
+    assert_eq(refusal(s"${times("a{", 128)}${times("}", 128)}"), "1:256 nested more than 128 deep")
+    assert_eq(refusal(s"${times("a.", 127)}a = 1"), "read")
+    assert_eq(refusal(s"${times("a.", 128)}a = 1"), "1:257 nested more than 128 deep")
+    assert_eq(refusal(s"${times("a.b{", 63)}${times("}", 63)}"), "read")
+    assert_eq(refusal(s"${times("a.b{", 64)}${times("}", 64)}"), "1:256 nested more than 128 deep")
+
+@test("siblings are not levels, and a hundred thousand of any bracket is refused, closed or not")
+deep_nesting_is_refused()
+    assert_eq(refusal(times("a { b = [1] }\n", 500)), "read")
+    assert_eq(refusal(times("[", 100000)), "1:129 nested more than 128 deep")
+    assert_eq(refusal(times("{", 100000)), "1:2 '{' cannot begin a key")
+    assert_eq(refusal(times("a{", 100000)), "1:256 nested more than 128 deep")
+    assert_eq(refusal(s"a = ${times("[", 100000)}${times("]", 100000)}"), "1:132 nested more than 128 deep")
+    assert_eq(refusal(s"${times("a.", 100000)}a = 1"), "1:257 nested more than 128 deep")
+
+private chain(links: int) -> string
+    var b = str_builder()
+
+    b.push("a0 = end\n")
+
+    for i in 1..links
+        b.push(s"a$i = $${a${i - 1}}\n")
+
+    b.push(s"top = $${a$links}\n")
+    b.finish()
+end chain
+
+@test("a chain of substitutions is followed, and one too long is refused where it starts")
+a_chain_is_limited()
+    assert_eq(refusal(chain(100)), "read")
+
+    var b = str_builder()
+
+    for i in 0..<100000
+        b.push(s"a$i = $${a${i + 1}}\n")
+
+    b.push("a100000 = end\n")
+    assert_eq(refusal(b.finish()), "1:6 more than 256 deep once its substitutions are followed")
+
+private doubling(first: string, lines: int, open: string, between: string, close: string) -> string
+    var b = str_builder()
+
+    b.push(s"a0 = $first\n")
+
+    for i in 1..lines
+        b.push(s"a$i = $open$${a${i - 1}}$between$${a${i - 1}}$close\n")
+
+    b.finish()
+end doubling
+
+@test("substitutions that double are refused, as text, as nothing at all, as arrays and as objects")
+doubling_is_refused()
+    assert_eq(refusal(doubling("x", 10, "", "", "")), "read")
+    assert(refusal(doubling("x", 60, "", "", "")).ends_with("the substitutions of this document come to too much"))
+    assert(refusal(doubling("\"\"", 60, "", "", "")).ends_with("the substitutions of this document come to too much"))
+    assert(refusal(doubling("1", 60, "[", ",", "]")).ends_with("the substitutions of this document come to too much"))
+    assert(refusal(doubling("1", 60, "{ l = ", ", r = ", " }")).ends_with("the substitutions of this document come to too much"))
+    assert(refusal(doubling("[1]", 60, "", "", "")).ends_with("the substitutions of this document come to too much"))
+
+@test("one long text named many times is refused, from the document or given")
+repeated_text_is_refused()
+    val long = times("x", 1000000)
+    val given: &Fn(string) -> Option[string] = name -> Some(long)
+
+    assert_eq(refusal(s"a = $long\nb = [${times("${a},", 10)}]"), "read")
+    assert_eq(refusal(s"a = $long\nb = [${times("${a},", 20)}]"), "2:86 the substitutions of this document come to too much")
+    assert(parse_with(source_of("t.conf", s"b = [${times("${a},", 10)}]"), given).is_ok())
+    assert(parse_with(source_of("t.conf", s"b = [${times("${a},", 20)}]"), given).is_err())
+
+@test("wide objects keep every field in order, whatever way they are written")
+wide_objects()
+    var flat = str_builder()
+    var dotted = str_builder()
+    var again = str_builder()
+
+    for i in 0..<50000
+        flat.push(s"k$i = $i\n")
+        dotted.push(s"a.k$i = $i\n")
+        again.push(s"a { k$i = $i }\n")
+
+    val text = flat.finish()
+    val one = parse(source_of("t.conf", s"a {\n$text}")).unwrap().root
+    val two = parse(source_of("t.conf", dotted.finish())).unwrap().root
+    val three = parse(source_of("t.conf", again.finish())).unwrap()
+
+    assert_eq(one.get("a").unwrap().fields().len(), 50000)
+    assert(same(one, two))
+    assert(same(one, three.root))
+    assert_eq(three.repeats.len(), 49999)
+
+    // Every name written again, the first half of them by a substitution's object.
+    val both = parse(source_of("t.conf", s"b {\n$text}\na {\n$text}\na = $${b}\na.k7 = seven\na.new = 1")).unwrap().root
+    val a = both.get("a").unwrap()
+
+    assert_eq(a.fields().len(), 50001)
+    assert_eq(a.get("k7").unwrap().as_text(), Some("seven"))
+    assert_eq(a.fields()[49999].key, "k49999")
+    assert_eq(a.fields()[50000].key, "new")
+
+@test("one key set many times to something unresolved keeps its layers")
+many_layers()
+    assert_eq(with_env(s"a = 1\n${times("a = ${?NOPE}\n", 50000)}"), with_env("a = 1"))
+    assert_eq(with_env(s"a = 1\n${times("a = ${?NOPE}\n", 50000)}a = $${PORT}"), with_env("a = \"9090\""))
+
+@test("a block merged into, replaced and merged into again holds only what came after")
+merging_starts_over()
+    assert_eq(with_env("a.b = 1\na.c = 2\na = 3\na.d = 4\na.e = 5"), with_env("a { d = 4, e = 5 }"))
+    assert_eq(with_env("a.b.c = 1\na.b.d = 2\na.b = null\na.b.e = 3\na.f = 4"), with_env("a { b { e = 3 }, f = 4 }"))
+    assert_eq(with_env("a.b = 1\na.c = 2\na = ${?NOPE}\na.d = 4"), with_env("a { b = 1, c = 2, d = 4 }"))
+
+@test("bytes that are not UTF-8 are refused wherever they stand")
+not_text_is_refused()
+    val cases: [4][]const u8 = [
+        [u8('a'), u8('='), 0xFF],
+        [0xC3, u8('='), u8('1')],
+        [u8('#'), u8(' '), 0xE2, 0x82],
+        [u8('a'), u8('='), u8('"'), 0xED, 0xA0, 0x80, u8('"')],
+    ]
+    val want = [2, 0, 2, 3]
+
+    for i in 0..<4
+        parse(source("t.conf", cases[i])) match
+            Ok(_) -> panic("read")
+            Err(d) ->
+                assert_eq(d.message, "not UTF-8 text")
+                assert_eq(int(d.span.start), want[i])
+
+@test("arrays side by side join in order, many of them and an empty one")
+arrays_join()
+    assert_eq(with_env("a = [1] ${b} [] [4, 5]\nb = [2, 3]"), with_env("a = [1, 2, 3, 4, 5]\nb = [2, 3]"))
+    assert_eq(refusal("b = [2]\na = ${b} { c = 1 }"), "2:10 cannot concatenate an array with an object")
+
+// -- rows --------------------------------------------------------------------------------------------
+
+private rows(text: string) -> string
+    parse_rows(text.bytes, env) match
+        Err(e) -> s"${e.line}:${e.column} ${e.message} | ${e.label} | ${e.note}"
+        Ok(rs) ->
+            var b = str_builder()
+
+            for r in rs
+                val kind = r.kind match
+                    RowObject -> "obj"
+                    RowArray -> "arr"
+                    RowText -> "text"
+                    RowWord -> "word"
+                    RowNumber -> "num"
+                    RowBool -> "bool"
+                    RowNull -> "null"
+
+                b.push(s"$kind ${r.key}@${r.key_line}:${r.key_column} ${r.line}:${r.column} ${r.text} ${r.count}\n")
+
+            b.finish()
+end rows
+
+@test("a document's rows are its values in order, each with its key, its place and how many it holds")
+rows_of_a_document()
+    assert_eq(rows("a { b = 0.10, \"c d\" = [x, \"y\"] }\ne = true\nf = null\ng = ${PORT}"),
+        "obj @0:0 1:1  4\n" +
+        "obj a@1:1 1:3  2\n" +
+        "num b@1:5 1:9 0.10 0\n" +
+        "arr c d@1:15 1:23  2\n" +
+        "word @0:0 1:24 x 0\n" +
+        "text @0:0 1:27 y 0\n" +
+        "bool e@2:1 2:5 true 0\n" +
+        "null f@3:1 3:5  0\n" +
+        "text g@4:1 4:5 9090 0\n")
+
+@test("an empty document is one empty object, and a root array one array")
+rows_of_nothing()
+    assert_eq(rows(""), "obj @0:0 1:1  0\n")
+    assert_eq(rows("[]"), "arr @0:0 1:1  0\n")
+
+@test("a row's column counts characters, and a byte-order mark is none")
+rows_count_characters()
+    assert_eq(rows("é = \"ж💡\", b = 1"), "obj @0:0 1:1  2\ntext é@1:1 1:5 ж💡 0\nnum b@1:11 1:15 1 0\n")
+    assert_eq(rows("\u{feff}a = 1\nb = 2"), "obj @0:0 1:1  2\nnum a@1:1 1:5 1 0\nnum b@2:1 2:5 2 0\n")
+    assert_eq(rows("\u{feff}a = ]"), "1:5 a value was expected | found `]` | ")
+
+@test("a row's place is the one `locate` says, for every value of long lines in many scripts")
+rows_agree_with_locate()
+    var b = str_builder()
+
+    for i in 0..<400
+        b.push(s"k$i = \"é€💡x\"")
+        b.push(if i % 97 == 0 then "\n" else ", ")
+
+    val text = b.finish()
+    val src = source_of("t", text)
+    val fields = parse(src).unwrap().root.fields()
+    val rs = parse_rows(text.bytes, env).unwrap()
+
+    assert_eq(rs.len(), 401)
+
+    for i in 0..<400
+        val key = src.locate(fields[i].key_span.start)
+        val value = src.locate(fields[i].value.span.start)
+
+        assert_eq(rs[i + 1].key_line, key.line)
+        assert_eq(rs[i + 1].key_column, key.col)
+        assert_eq(rs[i + 1].line, value.line)
+        assert_eq(rs[i + 1].column, value.col)

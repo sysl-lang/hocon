@@ -1,0 +1,76 @@
+module sh.sysl.hocon
+
+import sysl.buf.{Buf, buf}
+import sysl.hash_str
+
+// Where each name of an object's fields is, for the passes that look up as many names as there are.
+//
+// A caller asking a configuration for a few keys is served by `Value.get`'s scan. Reading and
+// resolving ask once per entry, and a scan there makes a file of a hundred thousand keys cost five
+// billion comparisons. The table belongs to one `Buf[Field]` that only grows and whose keys never
+// change; it is filled as it is asked, and an object of a few fields never fills one at all.
+
+// Below this many fields a scan is the quicker way.
+private val few: usize = 16
+
+private[hocon] struct Names
+    // Open addressing over a power of two: 0 is an empty slot, `i + 1` the field at `i`.
+    slots: Buf[usize]
+    // How many of the fields are in the table.
+    filed: usize
+
+    // Where the field named `key` is.
+    find(*self, fields: Buf[Field], key: string) -> Option[usize]
+        if fields.len() <= few then
+            for i in 0..<fields.len()
+                if fields[i].key == key then return Some(i)
+
+            return None
+        end if
+
+        self.catch_up(fields)
+
+        var at = self.slot_of(key)
+
+        while self.slots[at] != 0
+            val i = self.slots[at] - 1
+
+            if fields[i].key == key then return Some(i)
+
+            at = (at + 1) & (self.slots.len() - 1)
+
+        None
+    end find
+
+    // The fields pushed since the last question, into the table, at most half of which is ever used.
+    private catch_up(*self, fields: Buf[Field])
+        if fields.len() * 2 > self.slots.len() then
+            var size: usize = 64
+
+            while size < fields.len() * 4
+                size *= 2
+
+            self.slots = buf()
+            self.slots.reserve(size)
+
+            for _ in 0..<size
+                self.slots.push(0)
+
+            self.filed = 0
+        end if
+
+        while self.filed < fields.len()
+            var at = self.slot_of(fields[self.filed].key)
+
+            while self.slots[at] != 0
+                at = (at + 1) & (self.slots.len() - 1)
+
+            self.slots[at] = self.filed + 1
+            self.filed += 1
+        end while
+    end catch_up
+
+    private slot_of(self, key: string) -> usize = usize(hash_str(key) & u64(self.slots.len() - 1))
+end Names
+
+private[hocon] no_names() -> Names = Names(buf(), 0)

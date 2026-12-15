@@ -66,6 +66,49 @@ main()
 - `render(v)` writes a value back as HOCON that reads to the same tree, and `same(a, b)` compares two
   trees ignoring spans.
 
+## The environment
+
+A setting is often written with a default and a variable that overrides it, or names a secret that is
+only in the environment:
+
+```hocon
+port = 8080
+port = ${?PORT}
+url  = ${DATABASE_URL}
+```
+
+This package reads no environment by itself. `parse_with(src, given)` is `parse` with a function that
+is asked for the text of a path the document does not hold, and `resolve_with(src, root, given)` is
+`resolve` with one:
+
+```sysl
+import sh.sysl.hocon.*
+import sh.sysl.parsing.source_of
+import sysl.env
+
+main()
+    val src = source_of("app.hocon", "port = 8080\nport = ${?PORT}\n")
+
+    parse_with(src, name -> env.get(name)) match
+        Ok(doc) -> println(render(doc.root))     // port = "9090", where PORT is 9090
+        Err(d) -> println(d.render(src))
+```
+
+- **The document always wins**: the function is asked only for a path with no value there, and a value
+  of `null` is a value.
+- It is handed the path's names joined by dots, without quotes: `PORT`, or `a.b` for `${a.b}`.
+- What it answers is a **string** value (`as_quoted`), `"9090"` and not 9090, at the substitution's
+  span. It is text and nothing else: a `${` in it stays as it is.
+- `None` is a path that names nothing: an error for `${PORT}`, and no setting at all for `${?PORT}`.
+
+## Rows, for a caller in another language
+
+`parse_rows(bytes, given)` answers a `Buf[Row]` instead of a tree: every value in the order written,
+each followed by what it holds. A `Row { kind, key, key_line, key_column, line, column, text, count }`
+holds only numbers and text, so a binding copies the list across in one piece and builds its own
+tree, where a recursive `Value` would cross as a handle for each. A refusal is a `Refusal { line,
+column, message, label, note }`. `given` is `parse_with`'s; one that answers `None` gives nothing.
+
 ## The lossless tree, and editing a file
 
 `syntax(src)` reads a document into a tree that keeps every byte: `Syntax { src, root, pieces }`,
@@ -141,8 +184,14 @@ compiler's manifest reader has always given, since that is this package's first 
 - **`include`** — a document is read from one text this package was handed; it opens nothing.
 - **`+=`** and **a value that refers to its own earlier setting** (`path = ${path}":/bin"`), which is
   reported as a substitution cycle. Both need the history of a key, which a tree does not keep.
-- **Environment variables** are not consulted for a substitution that names nothing: that is an error
-  unless it was written `${?path}`.
+- **A substitution that names nothing** in the document, unless it was written `${?path}` or the
+  caller gave a value for it ([The environment](#the-environment)). `parse` itself never looks at an
+  environment variable.
+- **Text that is not UTF-8**, wherever it stands, at its first bad byte.
+- **A document nested more than 128 deep**: each object, each array and each dot of a key is a level.
+- **Substitutions that come to too much**: more than 256 levels deep, counting each substitution
+  followed on the way to a value, or more than 1,000,000 values or 16 MiB of text in all. A few lines
+  of `a1 = ${a0}${a0}` would otherwise ask for more memory than any machine has.
 - **`/* … */`** — HOCON's comments are `#` and `//` to the end of the line; it has no block comment.
 - `+` is allowed in an unquoted string except as the start of `+=`, so `1.0.0+build` needs no quotes.
 

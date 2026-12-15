@@ -2,7 +2,7 @@ module sh.sysl.hocon
 
 import sh.sysl.parsing.*
 import sysl.buf.{Buf, buf}
-import sysl.text.{from_utf8_unchecked, str_builder, StrBuilder}
+import sysl.text.{from_utf8, from_utf8_unchecked, str_builder, StrBuilder}
 
 // The reader: text to a tree that keeps every byte, which the value tree is derived from.
 //
@@ -121,11 +121,34 @@ private struct Reader
     src: Source
     s: Scanner
     leaves: Buf[Piece]
+    // How many objects and arrays the reader is inside, those a dotted key makes included.
+    depth: usize
 end Reader
+
+// How deep a document may nest. The reader, the resolver and everything that walks a tree call
+// themselves once per level, so without a limit a file of nothing but brackets overflows the stack.
+private val max_depth: usize = 128
+
+// The reader is about to go `levels` deeper, at `at`.
+private enter(r: *Reader, levels: usize, at: Span) -> Result[unit, Diagnostic]
+    r.depth += levels
+
+    if r.depth > max_depth then
+        return Err(error(at, s"nested more than $max_depth deep")
+            .with_note("each object, each array and each dot of a key is a level"))
+
+    Ok(())
+end enter
 
 /** A document read into its lossless tree. */
 syntax(src: Source) -> Result[Syntax, Diagnostic]
-    var r = Reader(src, scan(src), buf())
+    // Keys, words and strings are handed out as `string`s of the document's own bytes, so the bytes
+    // are text before anything is read from them.
+    from_utf8(src.bytes) match
+        Ok(_) -> ()
+        Err(e) -> return Err(error(one(e.offset), "not UTF-8 text"))
+
+    var r = Reader(src, scan(src), buf(), 0)
 
     // A byte-order mark is not part of the document.
     r.s.accept_seq("\u{feff}".bytes)
@@ -216,6 +239,8 @@ private read_object(r: *Reader, open: Option[usize]) -> Result[Node, Diagnostic]
     val start = r.s.offset
     var entries: Buf[Entry] = buf()
 
+    enter(r, 1, one(open.unwrap_or(start)))?
+
     loop
         skip_space(r)
 
@@ -245,6 +270,7 @@ private read_object(r: *Reader, open: Option[usize]) -> Result[Node, Diagnostic]
         Some(at) -> at
         None -> start
 
+    r.depth -= 1
     Ok(Node(Span(from, r.s.offset), NBlock(entries, open.is_some())))
 end read_object
 
@@ -292,6 +318,12 @@ private read_field(r: *Reader, open: Option[usize]) -> Result[Entry, Diagnostic]
     for k in path
         r.leaves.push(Piece(PKey, k.span))
 
+
+    // The name the limit falls on is the one to point at, not the last of a long key.
+    val last = path.len() - 1
+    val at = if r.depth + last > max_depth then max_depth + 1 - r.depth else last
+
+    enter(r, last, path[at].span)?
     skip_blanks(r)
 
     val value = r.s.peek() match
@@ -336,6 +368,7 @@ private read_field(r: *Reader, open: Option[usize]) -> Result[Entry, Diagnostic]
             return Err(error(r.s.here(), s"'${key_words(names)}' names nothing")
                 .with_label("expected '=', ':' or '{' after the key"))
 
+    r.depth -= path.len() - 1
     Ok(Entry(path, path[0].span.to(value.span), value))
 end read_field
 
@@ -414,7 +447,7 @@ end read_path
 /** A key path written as a document writes one, `a.b."c.d"`, read into its segments. */
 path_of(text: string) -> Result[Buf[string], Diagnostic]
     val src = source_of("path", text)
-    var r = Reader(src, scan(src), buf())
+    var r = Reader(src, scan(src), buf(), 0)
     val keys = read_path(&r, "a key")?
 
     if !r.s.at_end() then
@@ -431,6 +464,7 @@ private read_array(r: *Reader) -> Result[Node, Diagnostic]
     val open = r.s.offset
     var items: Buf[Node] = buf()
 
+    enter(r, 1, one(open))?
     r.s.bump()
 
     loop
@@ -458,6 +492,7 @@ private read_array(r: *Reader) -> Result[Node, Diagnostic]
 
                     end_of_entry(r, "an array element")?
 
+    r.depth -= 1
     Ok(Node(Span(open, r.s.offset), NList(items)))
 end read_array
 

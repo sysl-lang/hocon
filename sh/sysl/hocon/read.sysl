@@ -18,6 +18,15 @@ parse(src: Source) -> Result[Document, Diagnostic]
     Ok(Document(resolve(src, doc.root)?, doc.repeats))
 end parse
 
+/** As `parse`, with `given` asked for the text of a path the document does not hold, as `resolve_with`
+ * says: the environment, most often.
+ */
+parse_with(src: Source, given: &Fn(string) -> Option[string]) -> Result[Document, Diagnostic]
+    val doc = parse_unresolved(src)?
+
+    Ok(Document(resolve_with(src, doc.root, given)?, doc.repeats))
+end parse_with
+
 /** A document read as written, with its substitutions, concatenations and merges left in place. */
 parse_unresolved(src: Source) -> Result[Document, Diagnostic]
     val tree = syntax(src)?
@@ -52,15 +61,15 @@ end value_of
 private part_of(repeats: *Buf[Repeat], n: Node, path: Buf[string]) -> Value
     n.kind match
         NBlock(entries, _) ->
-            var fields: Buf[Field] = buf()
+            var into = filing_of(buf())
 
             for e in entries
                 val names = e.names()
                 val v = value_of(repeats, e.value, joined(path, names))
 
-                file_path(repeats, &fields, path, e.path, v)
+                file_path(repeats, &into, path, e.path, v)
 
-            Value(n.span, Obj(fields))
+            Value(n.span, Obj(into.fields))
         NList(items) ->
             var out: Buf[Value] = buf()
 
@@ -102,7 +111,7 @@ end joined_value
 
 // Files a value under a path into the fields being read, nesting a dotted path into the objects it
 // names.
-private file_path(repeats: *Buf[Repeat], fields: *Buf[Field], prefix: Buf[string], path: Buf[Key], value: Value)
+private file_path(repeats: *Buf[Repeat], into: *Filing, prefix: Buf[string], path: Buf[Key], value: Value)
     var v = value
     var i = path.len() - 1
 
@@ -115,44 +124,64 @@ private file_path(repeats: *Buf[Repeat], fields: *Buf[Field], prefix: Buf[string
         v = Value(path[i].span.to(v.span), Obj(inner))
         i -= 1
 
-    put(repeats, fields, prefix, Field(path[0].name, path[0].span, v, path.len() > 1))
+    put(repeats, into, prefix, Field(path[0].name, path[0].span, v, path.len() > 1))
 end file_path
+
+// An object while its entries are being filed: its fields, where each name is, and beside each field
+// that is itself being merged into, the same for it. The buffer is the one the finished object holds,
+// so what is filed into an inner object is in the outer one already, and filing a name costs the same
+// however many fields, and however many entries under one name, came before it.
+private struct Filing
+    fields: Buf[Field]
+    names: Names
+    inner: Buf[Option[&Filing]]
+end Filing
+
+private filing_of(fields: Buf[Field]) -> Filing
+    var inner: Buf[Option[&Filing]] = buf()
+
+    for _ in fields
+        inner.push(None)
+
+    Filing(fields, no_names(), inner)
+end filing_of
 
 // One field into an object's fields. **A name already there is HOCON's merge**: two objects become
 // one, a later plain value replaces whatever was there, and anything not known until resolution --
 // a substitution, a concatenation -- is kept as a merge of layers for the resolver to decide.
-private put(repeats: *Buf[Repeat], fields: *Buf[Field], prefix: Buf[string], f: Field)
-    for i in 0..<fields.len()
-        val old = fields[i]
-
-        if old.key == f.key then
-            val here = joined1(prefix, f.key)
-
-            if !old.implied && !f.implied then
-                repeats.push(Repeat(path_text(here), old.key_span, f.key_span))
-
-            val merged = old.value.kind match
-                Obj(was) ->
-                    f.value.kind match
-                        Obj(now) ->
-                            var acc: Buf[Field] = buf()
-
-                            for g in was
-                                acc.push(g)
-
-                            for g in now
-                                put(repeats, &acc, here, g)
-
-                            Value(old.value.span, Obj(acc))
-                        _ -> layered(old.value, f.value)
-                _ -> layered(old.value, f.value)
-
-            fields[i] = Field(old.key, old.key_span, merged, old.implied && f.implied)
+private put(repeats: *Buf[Repeat], into: *Filing, prefix: Buf[string], f: Field)
+    val i = into.names.find(into.fields, f.key) match
+        Some(at) -> at
+        None ->
+            into.fields.push(f)
+            into.inner.push(None)
             return
-        end if
-    end for
 
-    fields.push(f)
+    val old = into.fields[i]
+    val here = joined1(prefix, f.key)
+
+    if !old.implied && !f.implied then
+        repeats.push(Repeat(path_text(here), old.key_span, f.key_span))
+
+    var value = old.value
+
+    if old.value.is_obj() && f.value.is_obj() then
+        val inner = into.inner[i] match
+            Some(open) -> open
+            None ->
+                val open: &Filing = filing_of(old.value.fields())
+
+                into.inner[i] = Some(open)
+                open
+
+        for g in f.value.fields()
+            put(repeats, &*inner, here, g)
+    else
+        value = layered(old.value, f.value)
+        into.inner[i] = None
+    end if
+
+    into.fields[i] = Field(old.key, old.key_span, value, old.implied && f.implied)
 end put
 
 // What a key holds when it is set again and the earlier setting is not an object the later merges
@@ -160,13 +189,12 @@ end put
 private layered(below: Value, top: Value) -> Value
     if !unresolved(top) && !top.is_obj() then return top
 
-    var layers: Buf[Value] = buf()
+    // The layers so far are this reading's own, so the new one joins them in place.
+    var layers: Buf[Value] = below.kind match
+        Merge(was) -> was
+        _ -> buf()
 
-    below.kind match
-        Merge(was) ->
-            for l in was
-                layers.push(l)
-        _ -> layers.push(below)
+    if layers.is_empty() then layers.push(below)
 
     layers.push(top)
     Value(below.span.to(top.span), Merge(layers))

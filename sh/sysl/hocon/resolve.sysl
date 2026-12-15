@@ -2,7 +2,7 @@ module sh.sysl.hocon
 
 import sh.sysl.parsing.{Diagnostic, Source, Span, error}
 import sysl.buf.{Buf, buf}
-import sysl.text.str_builder
+import sysl.text.{join, str_builder}
 
 // Substitutions, concatenations and merges, replaced by what they come to.
 //
@@ -11,30 +11,91 @@ import sysl.text.str_builder
 // resolved is on a stack, and a substitution that reaches a path already on it is a cycle: `a =
 // ${a}`, or `a { b = ${a} }`, where `a` cannot be known until `b` is.
 //
-// **Environment variables are not consulted.** The specification falls back to one where a path is
-// missing; this package reads text a caller already has and touches nothing else, so a missing path
-// is an error unless it was written `${?path}`, and a caller that wants the environment in a document
-// puts it in the text.
+// **The environment is the caller's to give.** The specification falls back to an environment variable
+// where a path is missing; this package touches nothing but the text it was handed, so `resolve_with`
+// takes the function that answers for a missing path, and `resolve` has none: there a missing path is
+// an error unless it was written `${?path}`.
+//
+// **What a document comes to is limited**, because a few lines can ask for more than any machine
+// holds: thirty lines of `a1 = ${a0}${a0}` double to a gigabyte, and a chain of substitutions is a
+// call inside a call for each link.
 
 private struct Resolver
     src: Source
     root: Value
     stack: Buf[string]
+    // Where each name of the root is.
+    names: Names
+    // What answers for a path the document does not hold.
+    given: Option[&Fn(string) -> Option[string]]
+    // How many values the walk is inside, and how many substitutions.
+    depth: usize
+    inside: usize
+    // The substitution written in the document that the walk is inside, whichever others it reached.
+    outer: Span
+    // What substitutions have come to so far: values, and bytes of text.
+    values: usize
+    bytes: usize
 end Resolver
 
+private val max_walk: usize = 256
+private val max_values: usize = 1000000
+private val max_bytes: usize = 16777216
+
 /** A tree with every substitution, concatenation and merge replaced by what it comes to. */
-resolve(src: Source, root: Value) -> Result[Value, Diagnostic]
-    var r = Resolver(src, root, buf())
+resolve(src: Source, root: Value) -> Result[Value, Diagnostic] = resolved(src, root, None)
+
+/** As `resolve`, with `given` asked for the text of a path the document does not hold, `${PORT}` or
+ * `${?PORT}`: the environment, most often. It is handed the path's names joined by dots, with no
+ * quotes. Text it answers is a string value at the substitution's span, and `None` is a path that
+ * names nothing. The document always wins: `given` is never asked for a path that has a value there.
+ */
+resolve_with(src: Source, root: Value, given: &Fn(string) -> Option[string]) -> Result[Value, Diagnostic] =
+    resolved(src, root, Some(given))
+
+private resolved(src: Source, root: Value, given: Option[&Fn(string) -> Option[string]]) -> Result[Value, Diagnostic]
+    var r = Resolver(src, root, buf(), no_names(), given, 0, 0, root.span, 0, 0)
 
     walk(&r, root, buf()) match
         Ok(Some(v)) -> Ok(v)
         Ok(None) -> Ok(Value(root.span, Obj(buf())))
         Err(d) -> Err(d)
-end resolve
+end resolved
 
 // One value resolved, at a path. `None` is a `${?path}` that named nothing, which leaves its field
 // unset rather than set to anything.
 private walk(r: *Resolver, v: Value, path: Buf[string]) -> Result[Option[Value], Diagnostic]
+    r.depth += 1
+
+    if r.depth > max_walk then
+        return Err(error(if r.inside > 0 then r.outer else v.span, s"more than $max_walk deep once its substitutions are followed")
+            .with_note("each object, array and substitution on the way to a value is a level"))
+
+    if r.inside > 0 then
+        r.values += 1
+        spend(r, v.kind match
+            Str(s) -> s.bytes.len
+            Word(s) -> s.bytes.len
+            _ -> 0)?
+
+    val got = walk_kind(r, v, path)
+
+    r.depth -= 1
+    got
+end walk
+
+// Counts text a substitution came to, and refuses a document whose substitutions come to too much.
+private spend(r: *Resolver, bytes: usize) -> Result[unit, Diagnostic]
+    r.bytes += bytes
+
+    if r.values > max_values || r.bytes > max_bytes then
+        return Err(error(r.outer, "the substitutions of this document come to too much")
+            .with_note(s"they may come to $max_values values and $max_bytes bytes of text in all"))
+
+    Ok(())
+end spend
+
+private walk_kind(r: *Resolver, v: Value, path: Buf[string]) -> Result[Option[Value], Diagnostic]
     v.kind match
         Obj(fields) ->
             var out: Buf[Field] = buf()
@@ -63,7 +124,15 @@ private walk(r: *Resolver, v: Value, path: Buf[string]) -> Result[Option[Value],
                     None -> ()
 
             Ok(Some(Value(v.span, Arr(out))))
-        Subst(target, optional) -> lookup(r, target, optional, v.span)
+        Subst(target, optional) ->
+            if r.inside == 0 then r.outer = v.span
+
+            r.inside += 1
+
+            val got = lookup(r, target, optional, v.span)
+
+            r.inside -= 1
+            got
         Concat(parts) -> concat(r, v.span, parts, path)
         Merge(layers) ->
             var acc: Option[Value] = None
@@ -79,7 +148,7 @@ private walk(r: *Resolver, v: Value, path: Buf[string]) -> Result[Option[Value],
 
             Ok(acc)
         _ -> Ok(Some(v))
-end walk
+end walk_kind
 
 // What a substitution names.
 private lookup(r: *Resolver, target: Buf[string], optional: bool, span: Span) -> Result[Option[Value], Diagnostic]
@@ -92,18 +161,27 @@ private lookup(r: *Resolver, target: Buf[string], optional: bool, span: Span) ->
         if unresolved_kind(node) then
             node = resolved_at(r, node, walked, target, span)? match
                 Some(x) -> x
-                None -> return missing(target, optional, span)
+                None -> return missing(r, target, optional, span)
 
-        node.get(seg) match
+        val next = if walked.is_empty() then
+            val fields = r.root.fields()
+
+            r.names.find(fields, seg) match
+                Some(i) -> Some(fields[i].value)
+                None -> None
+        else
+            node.get(seg)
+
+        next match
             Some(x) -> node = x
-            None -> return missing(target, optional, span)
+            None -> return missing(r, target, optional, span)
 
         walked.push(seg)
     end for
 
     resolved_at(r, node, walked, target, span)? match
         Some(x) -> Ok(Some(x))
-        None -> missing(target, optional, span)
+        None -> missing(r, target, optional, span)
 end lookup
 
 private resolved_at(r: *Resolver, node: Value, at: Buf[string], target: Buf[string], span: Span) -> Result[Option[Value], Diagnostic]
@@ -131,11 +209,24 @@ private subst_text(target: Buf[string]) -> string
     b.finish()
 end subst_text
 
-private missing(target: Buf[string], optional: bool, span: Span) -> Result[Option[Value], Diagnostic]
+// A path the document has no value at: the text given for it, or nothing.
+private missing(r: *Resolver, target: Buf[string], optional: bool, span: Span) -> Result[Option[Value], Diagnostic]
+    r.given match
+        Some(given) ->
+            given(join(target.view(), ".")) match
+                Some(text) ->
+                    spend(r, text.bytes.len)?
+                    return Ok(Some(Value(span, Str(text))))
+                None -> ()
+        None -> ()
+
     if optional then return Ok(None)
 
     Err(error(span, s"no value at `${subst_text(target)}`")
-        .with_note("a substitution names a path from the top of the document; environment variables are not consulted"))
+        .with_note(if r.given.is_some() then
+            "a substitution names a path from the top of the document, or an environment variable; neither is set"
+        else
+            "a substitution names a path from the top of the document; environment variables are not consulted"))
 end missing
 
 // Values written side by side. Objects merge, arrays join, and everything else is text: a number is
@@ -166,6 +257,7 @@ private concat(r: *Resolver, span: Span, parts: Buf[Value], path: Buf[string]) -
 
     if lead.is_obj() || lead.is_arr() then
         var acc = lead
+        var items: Buf[Value] = buf()
         var seen = false
 
         for i in 0..<got.len()
@@ -173,28 +265,18 @@ private concat(r: *Resolver, span: Span, parts: Buf[Value], path: Buf[string]) -
 
             val x = got[i]
 
-            if !seen then
-                seen = true
-                continue
-            end if
-
-            if lead.is_obj() && x.is_obj() then
-                acc = merged(acc, x)
-            elif lead.is_arr() && x.is_arr() then
-                var items: Buf[Value] = buf()
-
-                for a in acc.items()
-                    items.push(a)
-
-                for b in x.items()
-                    items.push(b)
-
-                acc = Value(acc.span.to(x.span), Arr(items))
+            if x.is_arr() && lead.is_arr() then
+                for item in x.items()
+                    items.push(item)
+            elif x.is_obj() && lead.is_obj() then
+                acc = if seen then merged(acc, x) else x
             else
                 return Err(error(x.span, s"cannot concatenate ${lead.kind_name()} with ${x.kind_name()}"))
+
+            seen = true
         end for
 
-        return Ok(Some(Value(span, acc.kind)))
+        return Ok(Some(Value(span, if lead.is_arr() then Arr(items) else acc.kind)))
     end if
 
     var b = str_builder()
@@ -208,7 +290,11 @@ private concat(r: *Resolver, span: Span, parts: Buf[Value], path: Buf[string]) -
         b.push(text_of(r, x))
     end for
 
-    Ok(Some(Value(span, Str(b.finish()))))
+    val text = b.finish()
+
+    if r.inside > 0 then spend(r, text.bytes.len)?
+
+    Ok(Some(Value(span, Str(text))))
 end concat
 
 private is_gap(v: Value) -> bool = v.kind match
@@ -237,27 +323,19 @@ end text_of
  */
 merged(below: Value, top: Value) -> Value
     var out: Buf[Field] = buf()
+    var names = no_names()
 
     for f in below.fields()
         out.push(f)
 
     for f in top.fields()
-        var found = false
-
-        for i in 0..<out.len()
-            val old = out[i]
-
-            if old.key == f.key then
+        names.find(out, f.key) match
+            Some(i) ->
+                val old = out[i]
                 val v = if old.value.is_obj() && f.value.is_obj() then merged(old.value, f.value) else f.value
 
                 out[i] = Field(old.key, old.key_span, v, old.implied && f.implied)
-                found = true
-                break
-            end if
-        end for
-
-        if !found then out.push(f)
-    end for
+            None -> out.push(f)
 
     Value(below.span, Obj(out))
 end merged

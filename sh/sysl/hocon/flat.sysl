@@ -1,0 +1,145 @@
+module sh.sysl.hocon
+
+import sh.sysl.parsing.{Source, source}
+import sysl.buf.{Buf, buf}
+import sysl.slices.binary_search
+
+// A document as a list of rows, for a caller that cannot hold the tree.
+//
+// `Value` is recursive and its spans index a text the caller has to keep, which suits a sysl program
+// and not one in another language reading HOCON through a binding: there a tree crosses as one handle
+// per value, or not at all. Here every value is one row of plain numbers and text, its place already a
+// line and a column, and the caller builds whatever tree it wants in one pass.
+
+/** What a row is. `RowText` is a quoted string, and text a substitution made; `RowWord` an unquoted one. */
+enum RowKind
+    RowObject
+    RowArray
+    RowText
+    RowWord
+    RowNumber
+    RowBool
+    RowNull
+end RowKind
+
+/** One value of a document. A row is followed by the rows of what it holds: `count` of them directly
+ * inside it, each followed by its own.
+ *
+ * `key` and its place are those of the field the value is in, and `""`, 0 and 0 for the root and for
+ * an array's elements. `text` is a string's text, a number as it was written, and `true` or `false`.
+ * Lines and columns count from 1, a column in characters; a byte-order mark is not a character of the
+ * first line.
+ */
+struct Row
+    kind: RowKind
+    key: string
+    key_line: usize
+    key_column: usize
+    line: usize
+    column: usize
+    text: string
+    count: usize
+end Row
+
+/** Why a document was refused, with the place as a line and a column. `label` and `note` are the
+ * diagnostic's, and may be empty.
+ */
+struct Refusal
+    line: usize
+    column: usize
+    message: string
+    label: string
+    note: string
+end Refusal
+
+/** The bytes of a document read and resolved as `parse_with` does, as rows in the order written. */
+parse_rows(text: []const u8, given: &Fn(string) -> Option[string]) -> Result[Buf[Row], Refusal]
+    val src = source("", text)
+    val places = places_of(src)
+
+    parse_with(src, given) match
+        Ok(doc) ->
+            var out: Buf[Row] = buf()
+
+            add_rows(&out, places, doc.root, "", (0, 0))
+            Ok(out)
+        Err(d) ->
+            val (line, column) = places.at(d.span.start)
+
+            Err(Refusal(line, column, d.message, d.label, d.note))
+end parse_rows
+
+private add_rows(out: *Buf[Row], places: Places, v: Value, key: string, key_at: (usize, usize))
+    val (line, column) = places.at(v.span.start)
+    val row = (kind: RowKind, text: string, count: usize) ->
+        Row(kind, key, key_at.0, key_at.1, line, column, text, count)
+
+    v.kind match
+        Obj(fields) ->
+            out.push(row(RowObject, "", fields.len()))
+
+            for f in fields
+                add_rows(out, places, f.value, f.key, places.at(f.key_span.start))
+        Arr(items) ->
+            out.push(row(RowArray, "", items.len()))
+
+            for item in items
+                add_rows(out, places, item, "", (0, 0))
+        Str(s) -> out.push(row(RowText, s, 0))
+        Word(s) -> out.push(row(RowWord, s, 0))
+        Bool(b) -> out.push(row(RowBool, if b then "true" else "false", 0))
+        Null -> out.push(row(RowNull, "", 0))
+        _ -> out.push(row(RowNumber, v.as_word().unwrap_or(""), 0))
+end add_rows
+
+// Where each offset of a document is, as `Source.locate` says it, in a time that does not depend on
+// how long its line is: a document written on one line has every value on it, and counting each
+// column from the line's start would take the square of its length.
+private struct Places
+    src: Source
+    // How many characters begin before each multiple of `stride`.
+    marks: Buf[usize]
+    bom: bool
+
+    at(self, offset: usize) -> (usize, usize)
+        val (found, i) = binary_search(self.src.starts.view(), offset)
+        val line = if found then i else i - 1
+        val column = self.chars_before(offset) - self.chars_before(self.src.starts[line]) + 1
+
+        (line + 1, if line == 0 && self.bom && column > 1 then column - 1 else column)
+    end at
+
+    chars_before(self, offset: usize) -> usize
+        val block = offset / stride
+
+        self.marks[block] + starts_in(self.src.bytes[block * stride..<offset])
+    end chars_before
+end Places
+
+private val stride: usize = 128
+
+private places_of(src: Source) -> Places
+    val b = src.bytes
+    var marks: Buf[usize] = buf()
+    var n: usize = 0
+    var from: usize = 0
+
+    marks.push(0)
+
+    while from + stride <= b.len
+        n += starts_in(b[from..<from + stride])
+        from += stride
+        marks.push(n)
+
+    Places(src, marks, b.len >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF)
+end places_of
+
+// How many characters begin in these bytes: every byte but a continuation.
+private starts_in(b: []const u8) -> usize
+    var n: usize = 0
+
+    for c in b
+        if c & 0xC0 != 0x80 then n += 1
+
+    n
+end starts_in
