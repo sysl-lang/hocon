@@ -124,6 +124,124 @@ deep_nesting_is_refused()
     assert_eq(refusal(s"a = ${times("[", 100000)}${times("]", 100000)}"), "1:132 nested more than 128 deep")
     assert_eq(refusal(s"${times("a.", 100000)}a = 1"), "1:257 nested more than 128 deep")
 
+private within(text: string, limit: usize) -> string
+    val src = source_of("t.conf", text)
+
+    parse(src, limit) match
+        Ok(_) -> "read"
+        Err(d) -> s"${src.locate(d.span.start)} ${d.message}"
+end within
+
+// Each way a document nests, at the limit and one past it. The root is a level, so `limit - 1`
+// objects or arrays fit inside it.
+private holds_to(limit: int)
+    val n = usize(limit)
+    val over = s"nested more than $limit deep"
+
+    assert_eq(within(s"a = ${times("[", limit - 1)}${times("]", limit - 1)}", n), "read")
+    assert_eq(within(s"a = ${times("[", limit)}${times("]", limit)}", n), s"1:${limit + 4} $over")
+    assert_eq(within(s"${times("[", limit)}${times("]", limit)}", n), "read")
+    assert_eq(within(s"${times("[", limit + 1)}${times("]", limit + 1)}", n), s"1:${limit + 1} $over")
+    assert_eq(within(s"${times("a{", limit - 1)}${times("}", limit - 1)}", n), "read")
+    assert_eq(within(s"${times("a{", limit)}${times("}", limit)}", n), s"1:${2 * limit} $over")
+    assert_eq(within(s"${times("a.", limit - 1)}a = 1", n), "read")
+    assert_eq(within(s"${times("a.", limit)}a = 1", n), s"1:${2 * limit + 1} $over")
+end holds_to
+
+@test("a caller's limit is the one kept, raised or lowered, by brackets, braces or dots")
+a_given_limit_is_kept()
+    holds_to(2)
+    holds_to(4)
+    holds_to(127)
+    holds_to(129)
+    holds_to(600)
+
+@test("the default limit is the one the constant names, and a limit of nothing refuses everything")
+the_default_and_nothing()
+    assert_eq(default_max_depth, 128)
+    assert_eq(within("a = 1", 1), "read")
+    assert_eq(within("a = 1", 0), "1:1 nested more than 0 deep")
+
+@test("a raised limit lets a tree be read, printed, compared and laid out as rows")
+a_deep_tree_is_usable()
+    val text = s"${times("a.", 1000)}a = ${times("[", 1000)}x${times("]", 1000)}"
+    val root = parse(source_of("t.conf", text), 4000).unwrap().root
+    val given: &Fn(string) -> Option[string] = name -> None
+
+    assert(same(root, root))
+    assert(render(root).bytes.len > 4000)
+    assert_eq(parse_rows(text.bytes, given, 4000).unwrap().len(), 2002)
+    assert(parse_rows(text.bytes, given).is_err())
+
+@test("every way of reading takes the limit")
+every_reading_takes_the_limit()
+    val deep = source_of("t.conf", s"a = ${times("[", 200)}${times("]", 200)}")
+    val shallow = source_of("t.conf", "a { b { c = 1 } }")
+    val given: &Fn(string) -> Option[string] = name -> None
+
+    assert(syntax(deep).is_err())
+    assert(syntax(deep, 201).is_ok())
+    assert(syntax(shallow, 2).is_err())
+    assert(parse_unresolved(deep).is_err())
+    assert(parse_unresolved(deep, 201).is_ok())
+    assert(parse_unresolved(shallow, 2).is_err())
+    assert(parse_with(deep, given).is_err())
+    assert(parse_with(deep, given, 201).is_ok())
+    assert(parse(deep, max_depth = 201).is_ok())
+    assert(parse_with(shallow, given, 2).is_err())
+    assert(parse_rows(shallow.bytes, given, 3).is_ok())
+
+    parse_rows(shallow.bytes, given, 2) match
+        Ok(_) -> assert(false)
+        Err(r) -> assert_eq(r.message, "nested more than 2 deep")
+
+// `links` substitutions, each naming the next, so that the first is resolved through all of them.
+private forward_chain(links: int) -> string
+    var b = str_builder()
+
+    for i in 0..<links
+        b.push(s"a$i = $${a${i + 1}}\n")
+
+    b.push(s"a$links = end\n")
+    b.finish()
+end forward_chain
+
+@test("a chain of substitutions may be twice the limit deep, and 16 at least")
+a_chain_follows_the_limit()
+    assert_eq(within(forward_chain(254), 128), "read")
+    assert_eq(within(forward_chain(255), 128), "1:6 more than 256 deep once its substitutions are followed")
+    assert_eq(within(forward_chain(598), 300), "read")
+    assert_eq(within(forward_chain(599), 300), "1:6 more than 600 deep once its substitutions are followed")
+    assert_eq(within(forward_chain(18), 10), "read")
+    assert_eq(within(forward_chain(19), 10), "1:6 more than 20 deep once its substitutions are followed")
+    assert_eq(within(forward_chain(14), 2), "read")
+    assert_eq(within(forward_chain(15), 2), "1:6 more than 16 deep once its substitutions are followed")
+
+@test("a substitution that builds a tree deeper than any written is held to twice the limit")
+a_substituted_tree_follows_the_limit()
+    var b = str_builder()
+
+    b.push("a0 { x = 1 }\n")
+
+    for i in 1..<40
+        b.push(s"a$i { x = $${a${i - 1}} }\n")
+
+    val text = b.finish()
+
+    assert_eq(within(text, 128), "read")
+    assert(within(text, 10).ends_with("more than 20 deep once its substitutions are followed"))
+
+@test("resolving a tree already read takes the limit too")
+resolving_takes_the_limit()
+    val src = source_of("t.conf", forward_chain(300))
+    val doc = parse_unresolved(src).unwrap()
+    val given: &Fn(string) -> Option[string] = name -> None
+
+    assert(resolve(src, doc.root).is_err())
+    assert(resolve(src, doc.root, 200).is_ok())
+    assert(resolve_with(src, doc.root, given).is_err())
+    assert(resolve_with(src, doc.root, given, 200).is_ok())
+
 private chain(links: int) -> string
     var b = str_builder()
 

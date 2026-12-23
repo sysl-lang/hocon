@@ -20,7 +20,7 @@ error: expected ',' or a new line after the value of `pin`
 
 ```hocon
 dependencies {
-  hocon { git = "github.com/sysl-lang/hocon", version = "0.3.9" }
+  hocon { git = "github.com/sysl-lang/hocon", version = "0.3.10" }
 }
 ```
 
@@ -179,6 +179,24 @@ A binding with nothing after it but the end of the input, inside braces, is that
 (`targets { default =` is a block the writer is still typing). The messages are the ones the sysl
 compiler's manifest reader has always given, since that is this package's first reader.
 
+## How deep a document may nest
+
+128 levels unless the caller says otherwise, which is `default_max_depth`. `parse`, `parse_with`,
+`parse_unresolved`, `parse_rows`, `syntax`, `resolve`, `resolve_with` and the four edits each take a
+`max_depth` of their own, last:
+
+```sysl
+parse(src, max_depth = 512) match
+    Ok(doc) -> println("read")
+    Err(d) -> println(d.render(src))       // ... nested more than 512 deep
+```
+
+Reading, resolving and everything that walks a tree call themselves once per level, so a raised limit
+spends stack, up to about 2 KB a level. An 8 MB main-thread stack (arm64 macOS, a default build)
+overflows somewhere between 4,900 levels (objects or arrays written side by side) and 10,000 (a dotted
+key), and a thread with 512 KB at a few hundred. Past that the program ends rather than answering, so
+keep a limit for input you did not write well under it.
+
 ## What is refused, by name
 
 - **`include`** — a document is read from one text this package was handed; it opens nothing.
@@ -188,10 +206,13 @@ compiler's manifest reader has always given, since that is this package's first 
   caller gave a value for it ([The environment](#the-environment)). `parse` itself never looks at an
   environment variable.
 - **Text that is not UTF-8**, wherever it stands, at its first bad byte.
-- **A document nested more than 128 deep**: each object, each array and each dot of a key is a level.
-- **Substitutions that come to too much**: more than 256 levels deep, counting each substitution
-  followed on the way to a value, or more than 1,000,000 values or 16 MiB of text in all. A few lines
-  of `a1 = ${a0}${a0}` would otherwise ask for more memory than any machine has.
+- **A document nested more than 128 deep**, or whatever the caller says
+  ([How deep a document may nest](#how-deep-a-document-may-nest)): the root, each object, each array
+  and each dot of a key is a level.
+- **Substitutions that come to too much**: more than twice that limit deep (256 by default, 16 at
+  least), counting each substitution followed on the way to a value, or more than 1,000,000 values or
+  16 MiB of text in all. A few lines of `a1 = ${a0}${a0}` would otherwise ask for more memory than any
+  machine has.
 - **`/* … */`** — HOCON's comments are `#` and `//` to the end of the line; it has no block comment.
 - `+` is allowed in an unquoted string except as the start of `+=`, so `1.0.0+build` needs no quotes.
 

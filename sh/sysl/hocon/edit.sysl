@@ -37,12 +37,15 @@ val inline_limit: usize = 100
 
 /** The document with the value at `path` replaced by `value`, which is HOCON text (`"0.3.0"`,
  * `{ git = "…" }`, `[1, 2]`). Only the value's own bytes are rewritten.
+ *
+ * Every edit reads the document before and after, and refuses either where it nests more than
+ * `max_depth` deep, as `default_max_depth` says.
  */
-replace_value(src: Source, path: string, value: string) -> Result[Edit, Diagnostic]
-    val tree = syntax(src)?
+replace_value(src: Source, path: string, value: string, max_depth: usize = default_max_depth) -> Result[Edit, Diagnostic]
+    val tree = syntax(src, max_depth)?
     val target = path_of(path)?
 
-    one_value(value)?
+    one_value(value, max_depth)?
 
     val seen = entries_of(tree)?
     val p = the_place(src, seen, target, "replace")?
@@ -59,33 +62,33 @@ replace_value(src: Source, path: string, value: string) -> Result[Edit, Diagnost
     val sepless = first_after_blanks(b, key_end) == e.value.span.start
 
     if sepless && !value.bytes.is_empty() && value.bytes[0] != u8('{') then
-        return checked(src, target, key_end, e.value.span.end, s" = $value", true)
+        return checked(src, target, key_end, e.value.span.end, s" = $value", true, max_depth)
 
-    checked(src, target, e.value.span.start, e.value.span.end, value, true)
+    checked(src, target, e.value.span.start, e.value.span.end, value, true, max_depth)
 end replace_value
 
 /** The document with the entry at `path` taken out: its line, the comment lines directly above it
  * with no blank line between, and a comment after it on the same line. An entry that shares its line
  * with others (`{ a = 1, b = 2 }`) loses only itself and one comma.
  */
-remove_entry(src: Source, path: string) -> Result[Edit, Diagnostic]
-    val tree = syntax(src)?
+remove_entry(src: Source, path: string, max_depth: usize = default_max_depth) -> Result[Edit, Diagnostic]
+    val tree = syntax(src, max_depth)?
     val target = path_of(path)?
     val seen = entries_of(tree)?
     val p = the_place(src, seen, target, "remove")?
     val (start, end, insert) = removal(tree, p)
 
-    checked(src, target, start, end, insert, false)
+    checked(src, target, start, end, insert, false, max_depth)
 end remove_entry
 
 /** The document with an entry `path = value` added: into the deepest block of the path that already
  * exists, after the sibling sharing the most of its key, in the siblings' indent and alignment.
  */
-add_entry(src: Source, path: string, value: string) -> Result[Edit, Diagnostic]
-    val tree = syntax(src)?
+add_entry(src: Source, path: string, value: string, max_depth: usize = default_max_depth) -> Result[Edit, Diagnostic]
+    val tree = syntax(src, max_depth)?
     val target = path_of(path)?
 
-    one_value(value)?
+    one_value(value, max_depth)?
 
     val seen = entries_of(tree)?
     val here = places(seen, target)
@@ -97,16 +100,19 @@ add_entry(src: Source, path: string, value: string) -> Result[Edit, Diagnostic]
     val (block, rest) = home_of(src, tree, seen, target)?
     val (start, end, insert) = addition(tree, seen, block, rest, value)
 
-    checked(src, target, start, end, insert, true)
+    checked(src, target, start, end, insert, true, max_depth)
 end add_entry
 
 /** `replace_value` where the path is set and `add_entry` where it is not. */
-set_value(src: Source, path: string, value: string) -> Result[Edit, Diagnostic]
-    val tree = syntax(src)?
+set_value(src: Source, path: string, value: string, max_depth: usize = default_max_depth) -> Result[Edit, Diagnostic]
+    val tree = syntax(src, max_depth)?
     val target = path_of(path)?
     val seen = entries_of(tree)?
 
-    if places(seen, target).is_empty() then add_entry(src, path, value) else replace_value(src, path, value)
+    if places(seen, target).is_empty() then
+        add_entry(src, path, value, max_depth)
+    else
+        replace_value(src, path, value, max_depth)
 end set_value
 
 // -- where a path is written ---------------------------------------------------------------------
@@ -648,12 +654,13 @@ private byte_after_key(b: []const u8, e: Entry) -> u8
 
 // The edit applied, and the result read back: a splice that left something the reader refuses, or
 // that did not put the path where it was asked to be, is a mistake of this file, never written.
-private checked(src: Source, target: Buf[string], start: usize, end: usize, insert: string, present: bool) -> Result[Edit, Diagnostic]
+private checked(src: Source, target: Buf[string], start: usize, end: usize, insert: string, present: bool,
+        max_depth: usize) -> Result[Edit, Diagnostic]
     val b = src.bytes
     val text = s"${from_utf8_unchecked(b[0..<start])}$insert${from_utf8_unchecked(b[end..<b.len])}"
     val after = source_of(src.name, text)
 
-    syntax(after) match
+    syntax(after, max_depth) match
         Ok(tree) ->
             val seen = entries_of(tree)?
             val found = !places(seen, target).is_empty()
@@ -668,10 +675,10 @@ end checked
 
 // A value given to an edit must read as exactly one value, with nothing after it -- not a comment
 // either, which would swallow whatever follows the value where it is put.
-private one_value(value: string) -> Result[unit, Diagnostic]
+private one_value(value: string, max_depth: usize) -> Result[unit, Diagnostic]
     val src = source_of("value", s"x = $value")
 
-    syntax(src) match
+    syntax(src, max_depth) match
         Ok(tree) ->
             val n = entries_in(tree.root)
 

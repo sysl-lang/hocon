@@ -696,6 +696,46 @@ golden_dotted()
     assert_eq(added_in("qemu-an521", "features.core0.color", "red"), "@35\n+    color   = red\n")
     assert_eq(removed_in("qemu-an521", "features.core0.targets"), "@34\n-    targets.thumb-freestanding-soft.linker_script = \"core0.ld\"\n")
 
+@test("every edit takes the limit, for the document before it, the value and the document after")
+edits_take_the_limit()
+    val text = s"a = [[[1]]]\nb = 2\n"
+    val src = source_of("t.conf", text)
+
+    assert_eq(outcome(text, replace_value(src, "b", "3", 4)), "a = [[[1]]]\nb = 3\n")
+    assert_eq(outcome(text, remove_entry(src, "b", 4)), "a = [[[1]]]\n")
+    assert_eq(outcome(text, add_entry(src, "c", "3", 4)), "a = [[[1]]]\nb = 2\nc = 3\n")
+    assert_eq(outcome(text, set_value(src, "c", "3", 4)), "a = [[[1]]]\nb = 2\nc = 3\n")
+    assert_eq(outcome(text, set_value(src, "b", "3", 4)), "a = [[[1]]]\nb = 3\n")
+
+    // The document read before the edit.
+    assert_eq(outcome(text, replace_value(src, "b", "3", 3)), "refused: 1:7 nested more than 3 deep")
+    assert_eq(outcome(text, remove_entry(src, "b", 3)), "refused: 1:7 nested more than 3 deep")
+    assert_eq(outcome(text, add_entry(src, "c", "3", 3)), "refused: 1:7 nested more than 3 deep")
+    assert_eq(outcome(text, set_value(src, "c", "3", 3)), "refused: 1:7 nested more than 3 deep")
+
+    // The value, and the document the edit would leave.
+    assert_eq(outcome(text, replace_value(src, "b", "[[[[1]]]]", 4)), "refused: 1:1 `[[[[1]]]]` is not one value")
+    assert_eq(outcome(text, add_entry(src, "c.d.e.f.g", "1", 4)),
+        "refused: 3:1 the edit would leave a document that does not read: nested more than 4 deep")
+
+@test("a document deeper than the default is edited where the caller's limit covers it")
+edits_past_the_default()
+    var deep = str_builder()
+
+    for _ in 0..<200
+        deep.push("[")
+
+    for _ in 0..<200
+        deep.push("]")
+
+    val nest = deep.finish()
+    val text = s"a = $nest\nb = 2\n"
+    val src = source_of("t.conf", text)
+
+    assert_eq(outcome(text, replace_value(src, "b", "3")), "refused: 1:132 nested more than 128 deep")
+    assert_eq(outcome(text, replace_value(src, "b", "3", 300)), s"a = $nest\nb = 3\n")
+    assert_eq(outcome(text, set_value(src, "c", nest, 300)), s"a = $nest\nb = 2\nc = $nest\n")
+
 @test("golden: a manifest with a quoted key holding a dot")
 golden_quoted()
     assert_eq(replaced_in("yaml", "requires.pkg_config.\"yaml-0.1\"", "\"libyaml\""),

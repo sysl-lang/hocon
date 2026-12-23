@@ -53,11 +53,11 @@ struct Refusal
 end Refusal
 
 /** The bytes of a document read and resolved as `parse_with` does, as rows in the order written. */
-parse_rows(text: []const u8, given: &Fn(string) -> Option[string]) -> Result[Buf[Row], Refusal]
+parse_rows(text: []const u8, given: &Fn(string) -> Option[string], max_depth: usize = default_max_depth) -> Result[Buf[Row], Refusal]
     val src = source("", text)
     val places = places_of(src)
 
-    parse_with(src, given) match
+    parse_with(src, given, max_depth) match
         Ok(doc) ->
             var out: Buf[Row] = buf()
 

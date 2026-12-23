@@ -28,8 +28,9 @@ private struct Resolver
     names: Names
     // What answers for a path the document does not hold.
     given: Option[&Fn(string) -> Option[string]]
-    // How many values the walk is inside, and how many substitutions.
+    // How many values the walk is inside, how many it may be, and how many substitutions.
     depth: usize
+    limit: usize
     inside: usize
     // The substitution written in the document that the walk is inside, whichever others it reached.
     outer: Span
@@ -38,23 +39,39 @@ private struct Resolver
     bytes: usize
 end Resolver
 
-private val max_walk: usize = 256
 private val max_values: usize = 1000000
 private val max_bytes: usize = 16777216
 
-/** A tree with every substitution, concatenation and merge replaced by what it comes to. */
-resolve(src: Source, root: Value) -> Result[Value, Diagnostic] = resolved(src, root, None)
+// How many levels the walk may be inside for a document that may nest `max_depth` deep. Following a
+// substitution is a level of its own and so is each layer of a merge, so the walk is given twice the
+// document's limit, and never so few that a small limit leaves no room to follow one.
+private walk_limit(max_depth: usize) -> usize
+    if max_depth < 8 then
+        16
+    elif max_depth > 1000000000 then
+        max_depth
+    else
+        2 * max_depth
+end walk_limit
+
+/** A tree with every substitution, concatenation and merge replaced by what it comes to.
+ *
+ * Refused where that comes to more than twice `max_depth` levels (16 at least), counting each
+ * substitution followed on the way to a value. `default_max_depth` says what raising it costs.
+ */
+resolve(src: Source, root: Value, max_depth: usize = default_max_depth) -> Result[Value, Diagnostic] =
+    resolved(src, root, None, max_depth)
 
 /** As `resolve`, with `given` asked for the text of a path the document does not hold, `${PORT}` or
  * `${?PORT}`: the environment, most often. It is handed the path's names joined by dots, with no
  * quotes. Text it answers is a string value at the substitution's span, and `None` is a path that
  * names nothing. The document always wins: `given` is never asked for a path that has a value there.
  */
-resolve_with(src: Source, root: Value, given: &Fn(string) -> Option[string]) -> Result[Value, Diagnostic] =
-    resolved(src, root, Some(given))
+resolve_with(src: Source, root: Value, given: &Fn(string) -> Option[string], max_depth: usize = default_max_depth) -> Result[Value, Diagnostic] =
+    resolved(src, root, Some(given), max_depth)
 
-private resolved(src: Source, root: Value, given: Option[&Fn(string) -> Option[string]]) -> Result[Value, Diagnostic]
-    var r = Resolver(src, root, buf(), no_names(), given, 0, 0, root.span, 0, 0)
+private resolved(src: Source, root: Value, given: Option[&Fn(string) -> Option[string]], max_depth: usize) -> Result[Value, Diagnostic]
+    var r = Resolver(src, root, buf(), no_names(), given, 0, walk_limit(max_depth), 0, root.span, 0, 0)
 
     walk(&r, root, buf()) match
         Ok(Some(v)) -> Ok(v)
@@ -67,8 +84,8 @@ end resolved
 private walk(r: *Resolver, v: Value, path: Buf[string]) -> Result[Option[Value], Diagnostic]
     r.depth += 1
 
-    if r.depth > max_walk then
-        return Err(error(if r.inside > 0 then r.outer else v.span, s"more than $max_walk deep once its substitutions are followed")
+    if r.depth > r.limit then
+        return Err(error(if r.inside > 0 then r.outer else v.span, s"more than ${r.limit} deep once its substitutions are followed")
             .with_note("each object, array and substitution on the way to a value is a level"))
 
     if r.inside > 0 then

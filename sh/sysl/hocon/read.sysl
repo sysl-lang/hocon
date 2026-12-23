@@ -11,25 +11,31 @@ import sysl.text.{parse_long, parse_real, str_builder}
 // replaced, a bare word becomes the number, boolean or `null` it spells, and text written side by
 // side becomes one string.
 
-/** A document read and resolved: every substitution replaced by what it names. */
-parse(src: Source) -> Result[Document, Diagnostic]
-    val doc = parse_unresolved(src)?
+/** A document read and resolved: every substitution replaced by what it names.
+ *
+ * A document nesting more than `max_depth` deep is refused, and so is one more than twice that (16
+ * at least) once its substitutions are followed. `default_max_depth` says what raising it costs.
+ */
+parse(src: Source, max_depth: usize = default_max_depth) -> Result[Document, Diagnostic]
+    val doc = parse_unresolved(src, max_depth)?
 
-    Ok(Document(resolve(src, doc.root)?, doc.repeats))
+    Ok(Document(resolve(src, doc.root, max_depth)?, doc.repeats))
 end parse
 
 /** As `parse`, with `given` asked for the text of a path the document does not hold, as `resolve_with`
  * says: the environment, most often.
  */
-parse_with(src: Source, given: &Fn(string) -> Option[string]) -> Result[Document, Diagnostic]
-    val doc = parse_unresolved(src)?
+parse_with(src: Source, given: &Fn(string) -> Option[string], max_depth: usize = default_max_depth) -> Result[Document, Diagnostic]
+    val doc = parse_unresolved(src, max_depth)?
 
-    Ok(Document(resolve_with(src, doc.root, given)?, doc.repeats))
+    Ok(Document(resolve_with(src, doc.root, given, max_depth)?, doc.repeats))
 end parse_with
 
-/** A document read as written, with its substitutions, concatenations and merges left in place. */
-parse_unresolved(src: Source) -> Result[Document, Diagnostic]
-    val tree = syntax(src)?
+/** A document read as written, with its substitutions, concatenations and merges left in place, and
+ * refused where it nests more than `max_depth` deep.
+ */
+parse_unresolved(src: Source, max_depth: usize = default_max_depth) -> Result[Document, Diagnostic]
+    val tree = syntax(src, max_depth)?
     var repeats: Buf[Repeat] = buf()
     val root = value_of(&repeats, tree.root, buf())
 

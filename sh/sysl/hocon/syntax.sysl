@@ -121,34 +121,46 @@ private struct Reader
     src: Source
     s: Scanner
     leaves: Buf[Piece]
-    // How many objects and arrays the reader is inside, those a dotted key makes included.
+    // How many objects and arrays the reader is inside, those a dotted key makes included, and how
+    // many it may be.
     depth: usize
+    limit: usize
 end Reader
 
-// How deep a document may nest. The reader, the resolver and everything that walks a tree call
-// themselves once per level, so without a limit a file of nothing but brackets overflows the stack.
-private val max_depth: usize = 128
+/** How deep a document may nest where the caller gives no `max_depth` of its own. Each object, each
+ * array and each dot of a key is a level, and so is the document's root, braced or not.
+ *
+ * **A limit is what keeps the stack safe.** The reader, the resolver, and everything that walks or
+ * frees a tree call themselves once per level, so without one a file of nothing but brackets
+ * overflows the stack. Every function here that reads a document takes `max_depth`, and a caller who
+ * raises it is spending stack, up to about 2 KB a level. Measured on an 8 MB main-thread stack (arm64
+ * macOS, a default build), a document overflows it at about 4,900 levels of objects or arrays written
+ * side by side (`{a={}}{}`, `[[] []] []`), 6,800 of braces, 7,500 of brackets and 10,000 of a dotted
+ * key. A thread has less than the main stack, often 512 KB, which is a few hundred levels. A large
+ * limit costs nothing until a document is that deep, but it then lets a hostile one end the program.
+ */
+val default_max_depth: usize = 128
 
 // The reader is about to go `levels` deeper, at `at`.
 private enter(r: *Reader, levels: usize, at: Span) -> Result[unit, Diagnostic]
     r.depth += levels
 
-    if r.depth > max_depth then
-        return Err(error(at, s"nested more than $max_depth deep")
+    if r.depth > r.limit then
+        return Err(error(at, s"nested more than ${r.limit} deep")
             .with_note("each object, each array and each dot of a key is a level"))
 
     Ok(())
 end enter
 
-/** A document read into its lossless tree. */
-syntax(src: Source) -> Result[Syntax, Diagnostic]
+/** A document read into its lossless tree, refused where it nests more than `max_depth` deep. */
+syntax(src: Source, max_depth: usize = default_max_depth) -> Result[Syntax, Diagnostic]
     // Keys, words and strings are handed out as `string`s of the document's own bytes, so the bytes
     // are text before anything is read from them.
     from_utf8(src.bytes) match
         Ok(_) -> ()
         Err(e) -> return Err(error(one(e.offset), "not UTF-8 text"))
 
-    var r = Reader(src, scan(src), buf(), 0)
+    var r = Reader(src, scan(src), buf(), 0, max_depth)
 
     // A byte-order mark is not part of the document.
     r.s.accept_seq("\u{feff}".bytes)
@@ -321,7 +333,7 @@ private read_field(r: *Reader, open: Option[usize]) -> Result[Entry, Diagnostic]
 
     // The name the limit falls on is the one to point at, not the last of a long key.
     val last = path.len() - 1
-    val at = if r.depth + last > max_depth then max_depth + 1 - r.depth else last
+    val at = if r.depth + last > r.limit then r.limit + 1 - r.depth else last
 
     enter(r, last, path[at].span)?
     skip_blanks(r)
@@ -447,7 +459,7 @@ end read_path
 /** A key path written as a document writes one, `a.b."c.d"`, read into its segments. */
 path_of(text: string) -> Result[Buf[string], Diagnostic]
     val src = source_of("path", text)
-    var r = Reader(src, scan(src), buf(), 0)
+    var r = Reader(src, scan(src), buf(), 0, default_max_depth)
     val keys = read_path(&r, "a key")?
 
     if !r.s.at_end() then
